@@ -55,9 +55,15 @@ PLIST
 #
 # Create the identity once with Scripts/make-signing-cert.sh.
 IDENTITY="RokidSpatial Dev"
+# An Apple Development certificate (from Xcode) works as well: it gives the app
+# a stable identity too, so permissions survive rebuilds.
+APPLE_DEV="$(security find-identity -v -p codesigning | awk -F'"' '/Apple Development/ {print $2; exit}')"
 if security find-certificate -c "${IDENTITY}" >/dev/null 2>&1; then
     echo "› signing as '${IDENTITY}'"
     SIGN_AS="${IDENTITY}"
+elif [ -n "${APPLE_DEV}" ]; then
+    echo "› signing as '${APPLE_DEV}'"
+    SIGN_AS="${APPLE_DEV}"
 else
     echo "› signing ad-hoc — no '${IDENTITY}' identity found"
     echo "  (Screen Recording permission will lapse on every rebuild;"

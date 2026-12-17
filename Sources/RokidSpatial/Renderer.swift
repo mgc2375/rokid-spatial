@@ -344,6 +344,20 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// Where to draw the aim dot on the main screen, and its state (see
     /// GazeLink); nil hides it. 4 = gaze only, no hand.
     var aimPosition: (() -> (uv: SIMD2<Float>, state: Int)?)?
+    /// The aim dot glides: points arrive at the camera's ~30 a second, and the
+    /// dot travels each segment over that interval instead of hopping.
+    private var aimFrom = SIMD2<Float>(-1, -1), aimTo = SIMD2<Float>(-1, -1), aimShown = SIMD2<Float>(-1, -1)
+    private var aimStart: CFAbsoluteTime = 0
+    private func glide(_ target: SIMD2<Float>) -> SIMD2<Float> {
+        let now = CFAbsoluteTimeGetCurrent()
+        if aimShown.x < 0 || simd_distance(target, aimShown) > 0.25 {
+            aimFrom = target; aimTo = target; aimShown = target; return target
+        }
+        if target != aimTo { aimFrom = aimShown; aimTo = target; aimStart = now }
+        let t = Float(min(1, (now - aimStart) / 0.033))
+        aimShown = aimFrom + (aimTo - aimFrom) * t
+        return aimShown
+    }
     /// Aim dot sprites by state: hover, held, laser, hand only, gaze only.
     private lazy var aimTextures: [MTLTexture?] = [
         Self.makeDot(device: device, ring: SIMD4(1, 1, 1, 0.95), fill: SIMD4(1, 1, 1, 0.15)),
@@ -969,8 +983,9 @@ final class Renderer: NSObject, MTKViewDelegate {
             // The aim dot: where the remote PC's pointer is going, drawn now
             // rather than when the remote-desktop video catches up. A fixed
             // angular size (about 0.6°) whatever the screen's size.
-            if let aim = aimPosition?(), aim.uv.x >= 0, aim.uv.x <= 1, aim.uv.y >= 0, aim.uv.y <= 1,
-               let dot = aimTextures[min(max(aim.state, 0), aimTextures.count - 1)] {
+            if let raw = aimPosition?(), raw.uv.x >= 0, raw.uv.x <= 1, raw.uv.y >= 0, raw.uv.y <= 1,
+               let dot = aimTextures[min(max(raw.state, 0), aimTextures.count - 1)] {
+                let aim = (uv: glide(raw.uv), state: raw.state)
                 let extent = screen.size(aspect: contentAspect)
                 let radius = screen.distance * 0.0055
                 let du = radius / extent.x, dv = radius / extent.y
