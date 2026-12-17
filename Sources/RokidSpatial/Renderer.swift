@@ -25,11 +25,27 @@ struct VertexOut {
 };
 
 // Shared fragment parameters. tint.rgb = per-channel gains (eye care),
-// tint.a = overall dim (head-down peek). misc.x = sharpen strength 0-1.
+// tint.a = overall dim (head-down peek). misc.x = sharpen strength 0-1,
+// misc.y = edge feather width (0 = hard edge). crop = the part of the
+// texture this surface shows (u0, v0, u1, v1), so the feather is measured
+// on the surface, not the texture.
 struct FragParams {
     float4 tint;
     float4 misc;
+    float4 crop;
 };
+
+// The remote-PC screen has no hard edge: it fades into black, and black is
+// see-through on the birdbath optics, so the picture seems to hang in the
+// room rather than sit in a frame.
+static float edgeFade(float2 uv, constant FragParams &params)
+{
+    float w = params.misc.y;
+    if (w <= 0.0001) return 1.0;
+    float2 s = (uv - params.crop.xy) / max(params.crop.zw - params.crop.xy, float2(1e-4));
+    float d = min(min(s.x, 1.0 - s.x), min(s.y, 1.0 - s.y));
+    return smoothstep(0.0, w, d);
+}
 
 // Unsharp mask clamped to the local min/max — the clamp is what separates
 // "text pops" from "text grows white halos". Four extra taps; base already
@@ -77,7 +93,7 @@ fragment float4 fragmentMain(VertexOut in [[stage_in]],
     if (params.misc.x > 0.001) {
         c = sharpened(c, tex, smp, in.uv, params.misc.x);
     }
-    return float4(c * params.tint.rgb * params.tint.a, 1.0);
+    return float4(c * params.tint.rgb * params.tint.a * edgeFade(in.uv, params), 1.0);
 }
 
 // Catmull-Rom in 9 bilinear taps — the 4×4 kernel evaluated as 3×3
@@ -130,7 +146,7 @@ fragment float4 fragmentCrisp(VertexOut in [[stage_in]],
     if (params.misc.x > 0.001) {
         c = sharpened(c, tex, smp, in.uv, params.misc.x);
     }
-    return float4(c * params.tint.rgb * params.tint.a, 1.0);
+    return float4(c * params.tint.rgb * params.tint.a * edgeFade(in.uv, params), 1.0);
 }
 
 // Anti-moiré variant: a 4-tap rotated-grid supersample, taps spread across
@@ -154,7 +170,7 @@ fragment float4 fragmentSmooth(VertexOut in [[stage_in]],
     if (params.misc.x > 0.001) {
         c = sharpened(c, tex, smp, in.uv, params.misc.x);
     }
-    return float4(c * params.tint.rgb * params.tint.a, 1.0);
+    return float4(c * params.tint.rgb * params.tint.a * edgeFade(in.uv, params), 1.0);
 }
 
 // Temporal supersampling accumulation. The scene is a rotation-only camera
@@ -305,6 +321,63 @@ final class Renderer: NSObject, MTKViewDelegate {
     private struct FragParams {
         var tint: SIMD4<Float>
         var misc: SIMD4<Float>
+        var crop: SIMD4<Float>
+    }
+
+    // MARK: Remote PC
+
+    /// The part of the main texture to show (u0, v0, u1, v1): the remote
+    /// PC's picture inside its viewer window. Set from the capture queue.
+    private var contentCropValue = SIMD4<Float>(0, 0, 1, 1)
+    var contentCrop: SIMD4<Float> {
+        get { frameLock.lock(); defer { frameLock.unlock() }; return contentCropValue }
+        set { frameLock.lock(); contentCropValue = newValue; frameLock.unlock() }
+    }
+    /// Edge feather of the main screen, as a fraction of its size; 0 = hard edge.
+    var feather: Float = 0
+    /// Holo mode: the Revit model drawn in place of the screen, once it has arrived.
+    var holo: HoloRenderer?
+    var holoActive = false
+    /// Receives, once a frame, where the line of sight meets the main
+    /// screen (0…1 across what is shown), or nil when it points away.
+    var gazeSink: ((SIMD2<Float>?) -> Void)?
+    /// Where to draw the aim dot on the main screen, and its state (see
+    /// GazeLink); nil hides it. 4 = gaze only, no hand.
+    var aimPosition: (() -> (uv: SIMD2<Float>, state: Int)?)?
+    /// Aim dot sprites by state: hover, held, laser, hand only, gaze only.
+    private lazy var aimTextures: [MTLTexture?] = [
+        Self.makeDot(device: device, ring: SIMD4(1, 1, 1, 0.95), fill: SIMD4(1, 1, 1, 0.15)),
+        Self.makeDot(device: device, ring: SIMD4(0.35, 0.85, 1, 1), fill: SIMD4(0.35, 0.85, 1, 0.75)),
+        Self.makeDot(device: device, ring: SIMD4(1, 0.25, 0.2, 1), fill: SIMD4(1, 0.25, 0.2, 0.6)),
+        Self.makeDot(device: device, ring: SIMD4(1, 1, 1, 0.8), fill: SIMD4(1, 1, 1, 0.1)),
+        Self.makeDot(device: device, ring: SIMD4(1, 1, 1, 0.3), fill: SIMD4(0, 0, 0, 0)),
+    ]
+
+    /// A soft-edged ring-and-fill disc, 64 px, premultiplied-free BGRA.
+    private static func makeDot(device: MTLDevice, ring: SIMD4<Float>, fill: SIMD4<Float>) -> MTLTexture? {
+        let size = 64
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: size, height: size, mipmapped: false)
+        descriptor.usage = .shaderRead
+        guard let texture = device.makeTexture(descriptor: descriptor) else { return nil }
+        var bytes = [UInt8](repeating: 0, count: size * size * 4)
+        for y in 0..<size {
+            for x in 0..<size {
+                let dx = (Float(x) + 0.5) / Float(size) * 2 - 1
+                let dy = (Float(y) + 0.5) / Float(size) * 2 - 1
+                let r = (dx * dx + dy * dy).squareRoot()
+                let ringA = max(0, 1 - abs(r - 0.78) / 0.12)
+                let fillA: Float = r < 0.66 ? 1 : max(0, 1 - (r - 0.66) / 0.06)
+                let a = min(1, ringA * ring.w + fillA * fill.w * (1 - ringA))
+                let c = a > 0 ? (ring * ringA * ring.w + fill * fillA * fill.w * (1 - ringA)) / max(a, 1e-4) : .zero
+                let i = (y * size + x) * 4
+                bytes[i] = UInt8(min(255, c.z * 255)); bytes[i + 1] = UInt8(min(255, c.y * 255))
+                bytes[i + 2] = UInt8(min(255, c.x * 255)); bytes[i + 3] = UInt8(min(255, a * 255))
+            }
+        }
+        texture.replace(region: MTLRegionMake2D(0, 0, size, size), mipmapLevel: 0,
+                        withBytes: bytes, bytesPerRow: size * 4)
+        return texture
     }
 
     /// Head-down peek (idea borrowed from VITURE's SpaceWalker): as the head
@@ -612,7 +685,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// `azimuth` radians about the vertical axis or `elevation` about the
     /// horizontal one.
     private func fillMesh(_ buffer: MTLBuffer, aspect: Float,
-                          azimuth: Float, elevation: Float = 0) {
+                          azimuth: Float, elevation: Float = 0,
+                          crop: SIMD4<Float> = SIMD4(0, 0, 1, 1)) {
         let mesh = buffer.contents().bindMemory(
             to: SIMD4<Float>.self, capacity: Self.meshVertexCount * 2)
         for column in 0...Self.meshColumns {
@@ -622,10 +696,11 @@ final class Renderer: NSObject, MTKViewDelegate {
             let top = Self.swing(screen.surfacePoint(u: u, v: 0, aspect: aspect),
                                  azimuth: azimuth, elevation: elevation)
             let base = column * 4
+            let tu = crop.x + u * (crop.z - crop.x)
             mesh[base + 0] = SIMD4(bottom.x, bottom.y, bottom.z, 1)
-            mesh[base + 1] = SIMD4(u, 1, 0, 0)
+            mesh[base + 1] = SIMD4(tu, crop.w, 0, 0)
             mesh[base + 2] = SIMD4(top.x, top.y, top.z, 1)
-            mesh[base + 3] = SIMD4(u, 0, 0, 0)
+            mesh[base + 3] = SIMD4(tu, crop.y, 0, 0)
         }
     }
 
@@ -674,6 +749,18 @@ final class Renderer: NSObject, MTKViewDelegate {
               let descriptor = view.currentRenderPassDescriptor,
               let commandBuffer = commandQueue.makeCommandBuffer()
         else { return }
+
+        // Holo mode: the model hangs in the room instead of the screen. Until
+        // its first pieces arrive the screen stays up, so there is never a
+        // blank view.
+        if holoActive, let holo,
+           holo.draw(commandBuffer: commandBuffer, target: drawable.texture, head: head, dim: 1) {
+            commandBuffer.present(drawable)
+            commandBuffer.commit()
+            prevRenderHead = head
+            historyValid = false
+            return
+        }
 
         let texture = prepareTexture(commandBuffer: commandBuffer)
 
@@ -727,7 +814,8 @@ final class Renderer: NSObject, MTKViewDelegate {
             tint = SIMD4(pow(tint.x, 2.2), pow(tint.y, 2.2),
                          pow(tint.z, 2.2), pow(tint.w, 2.2))
         }
-        var params = FragParams(tint: tint, misc: SIMD4<Float>(sharpen, 0, 0, 0))
+        let crop = contentCrop
+        var params = FragParams(tint: tint, misc: SIMD4<Float>(sharpen, feather, 0, 0), crop: crop)
         encoder.setFragmentBytes(&params, length: MemoryLayout<FragParams>.size, index: 0)
 
         // tan(fovX/2), tan(fovY/2) — captured for the accumulation pass's
@@ -739,13 +827,18 @@ final class Renderer: NSObject, MTKViewDelegate {
             let height = Double(view.drawableSize.height)
             let aspect = Float(width / height)
 
-            let contentAspect = Float(texture.width) / Float(texture.height)
+            let contentAspect = Float(texture.width) * (crop.z - crop.x)
+                / max(Float(texture.height) * (crop.w - crop.y), 1)
             let model = screen.anchorRotation()
 
             // Rebuild the screen surfaces: alternating bottom/top vertices
             // per column form one triangle strip across each (possibly
             // curved) surface, positions in the anchor's local frame.
-            fillMesh(vertexBuffer, aspect: contentAspect, azimuth: 0)
+            fillMesh(vertexBuffer, aspect: contentAspect, azimuth: 0, crop: crop)
+
+            // Where the head points on what is shown — Claude-Skydive's
+            // look-and-pinch aims with it.
+            gazeSink?(screen.gazeHit(head: head, aspect: contentAspect))
 
             // Prepare whichever side screens are live this frame. Beside:
             // right hangs at a negative azimuth, left at a positive one.
@@ -851,6 +944,12 @@ final class Renderer: NSObject, MTKViewDelegate {
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0,
                                    vertexCount: Self.meshVertexCount)
 
+            // Side screens and sprites: whole textures, hard edges.
+            var plain = params
+            plain.misc.y = 0
+            plain.crop = SIMD4(0, 0, 1, 1)
+            encoder.setFragmentBytes(&plain, length: MemoryLayout<FragParams>.size, index: 0)
+
             for side in sideRender {
                 encoder.setVertexBuffer(sideVertexBuffers[side.index], offset: 0, index: 0)
                 encoder.setFragmentTexture(side.texture, index: 0)
@@ -864,6 +963,32 @@ final class Renderer: NSObject, MTKViewDelegate {
                                        length: MemoryLayout<SIMD4<Float>>.stride * cursorVertices.count,
                                        index: 0)
                 encoder.setFragmentTexture(sprite, index: 0)
+                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            }
+
+            // The aim dot: where the remote PC's pointer is going, drawn now
+            // rather than when the remote-desktop video catches up. A fixed
+            // angular size (about 0.6°) whatever the screen's size.
+            if let aim = aimPosition?(), aim.uv.x >= 0, aim.uv.x <= 1, aim.uv.y >= 0, aim.uv.y <= 1,
+               let dot = aimTextures[min(max(aim.state, 0), aimTextures.count - 1)] {
+                let extent = screen.size(aspect: contentAspect)
+                let radius = screen.distance * 0.0055
+                let du = radius / extent.x, dv = radius / extent.y
+                let corners: [(Float, Float, SIMD2<Float>)] = [
+                    (aim.uv.x - du, aim.uv.y + dv, SIMD2(0, 1)),
+                    (aim.uv.x + du, aim.uv.y + dv, SIMD2(1, 1)),
+                    (aim.uv.x - du, aim.uv.y - dv, SIMD2(0, 0)),
+                    (aim.uv.x + du, aim.uv.y - dv, SIMD2(1, 0)),
+                ]
+                let dotVertices = corners.flatMap { (u, v, uv) -> [SIMD4<Float>] in
+                    let p = screen.surfacePoint(u: u, v: v, aspect: contentAspect) * 0.99
+                    return [SIMD4(p.x, p.y, p.z, 1), SIMD4(uv.x, uv.y, 0, 0)]
+                }
+                encoder.setRenderPipelineState(cursorPipelines[fb])
+                encoder.setVertexBytes(dotVertices,
+                                       length: MemoryLayout<SIMD4<Float>>.stride * dotVertices.count,
+                                       index: 0)
+                encoder.setFragmentTexture(dot, index: 0)
                 encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
             }
         }

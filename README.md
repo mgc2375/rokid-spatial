@@ -101,6 +101,32 @@ themselves are still *reachable* — `rokid-display-mode` and the
 protocol side stays documented in [PROTOCOL.md](PROTOCOL.md) — they are just
 not something the product chooses. The full post-mortem is in RESEARCH.md.
 
+## Remote PC mode (GoToMyPC) and look and pinch
+
+Under **Glasses only**, tick **Remote PC window**. The glasses then show a single app's window: by
+default GoToMyPC, the remote desktop of another computer.
+
+- **Cropped:** the title bar, an optional toolbar strip and any black letterbox bars are cut away,
+  so you see the PC's picture and nothing else.
+- **Pinned in the room and curved:** turn your head to look across it, and make it large.
+- **Edge-faded into black:** black is see-through on these optics, so the picture hangs in the room
+  with no frame.
+- **No Mac cursor.**
+
+With **Look and pinch** on, it sends where your head points on the PC's picture (0..1) to
+127.0.0.1:7312, at the render rate. Claude-Skydive's webcam end (`skydived --gestures-send ...
+--gaze`) turns that plus your hand into the PC's pointer and sends it to the office PC. It sends the
+aim back to :7313, and the glasses draw that as a dot straight away. The full setup is in
+Claude-Skydive's `docs/look-and-pinch.md`.
+
+## Holo mode (Revit model as a hologram)
+
+Press ⌃⌥H, or hold up two fingers on both hands, to swap the window for the Revit model from the
+office PC. It hangs in the room and you turn it, scale it and slice it with your hands. Picking an
+element selects it in Revit. The model, gestures and picks come through Claude-Skydive (`--gaze`), on
+127.0.0.1:7314 with a per-run secret. Rendering is in `HoloRenderer.swift`; the model, pose and picking
+are in `RokidKit/HoloModel.swift`, which has tests. The setup is in Claude-Skydive's `docs/holo.md`.
+
 ## Status
 
 | Piece | State |

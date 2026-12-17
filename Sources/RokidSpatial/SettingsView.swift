@@ -166,7 +166,53 @@ struct SettingsView: View {
                     .disabled(!controller.isRunning)
             }
 
+            // Holo: the Revit model from the office PC as a hologram.
+            HStack {
+                Button(controller.holoMode ? "Back to window" : "Holo (Revit model)") { controller.toggleHolo() }
+                    .font(.caption)
+                    .disabled(!controller.isRunning)
+                Picker("", selection: $controller.holoStyle) {
+                    Text("Materials").tag(0)
+                    Text("Hologram").tag(1)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 170)
+                Button("Reset") { controller.resetHolo() }
+                    .font(.caption)
+                    .disabled(!controller.holoMode)
+            }
+            Text(controller.holoStatus + (controller.holoPicked.isEmpty ? "" : "\nPicked: \(controller.holoPicked)"))
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
             if controller.source == .glassesOnly {
+                // Remote PC: one app's window (the remote desktop) instead of
+                // the whole Mac desktop, pinned in the room and edge-faded.
+                Toggle("Remote PC window", isOn: $controller.remotePC)
+                    .font(.caption)
+                    .disabled(controller.isRunning)
+                if controller.remotePC {
+                    labelled("App") {
+                        TextField("GoToMyPC", text: $controller.remoteApp)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption)
+                            .disabled(controller.isRunning)
+                    }
+                    slider("Toolbar crop", value: $controller.remoteTopCrop,
+                           range: 0...120, unit: "pt", format: "%.0f")
+                        .disabled(controller.isRunning)
+                    slider("Edge fade", value: $controller.feather,
+                           range: 0...0.15, unit: "", format: "%.2f")
+                    Toggle("Look and pinch (Claude-Skydive --gaze)", isOn: $controller.lookAndPinch)
+                        .font(.caption)
+                        .disabled(controller.isRunning)
+                    Text("Shows only the \(controller.remoteApp) window, cropped to the PC's picture, fixed in the room and curved: turn your head to look across it. Size and distance are the sliders above. Keep the Mac's own mouse off the window while you gesture.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 labelled("Side screens") {
                     Picker("", selection: $controller.sideScreens) {
                         ForEach(SpatialController.SideScreens.allCases) { sides in
@@ -175,7 +221,7 @@ struct SettingsView: View {
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
-                    .disabled(controller.isRunning)
+                    .disabled(controller.isRunning || controller.remotePC)
                 }
                 // Always visible, greyed until side screens are on — a row
                 // that only appears after another picker changes is a row

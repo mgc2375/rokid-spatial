@@ -232,6 +232,35 @@ public final class VirtualScreen {
         return SIMD3((u - 0.5) * extent.x, y, -distance)
     }
 
+    /// Where the line of sight meets the screen, as texture coordinates
+    /// (u 0 left → 1 right, v 0 top → 1 bottom) — the inverse of
+    /// `surfacePoint`. `nil` when the head points away from the screen
+    /// altogether; values outside 0…1 mean "beside it".
+    ///
+    /// The ray starts at the eye and runs along the head's -Z, taken into
+    /// the frame the screen is drawn in (`displayAnchor`), so it matches what
+    /// is on the panel this frame.
+    public func gazeHit(head: simd_quatf, aspect: Float) -> SIMD2<Float>? {
+        let dir = (displayAnchor.inverse * head).normalized.act(SIMD3<Float>(0, 0, -1))
+        let extent = size(aspect: aspect)
+        guard extent.x > 0, extent.y > 0 else { return nil }
+        if curved {
+            let horizontal = (dir.x * dir.x + dir.z * dir.z).squareRoot()
+            guard horizontal > 1e-4 else { return nil }
+            let angle = atan2(dir.x, -dir.z)
+            // Outside the half-turn the arc lives in, the ray never meets it.
+            guard abs(angle) < .pi * 0.75 else { return nil }
+            let t = distance / horizontal
+            let y = t * dir.y
+            return SIMD2(angle * distance / extent.x + 0.5,
+                         0.5 - (y - verticalOffset) / extent.y)
+        }
+        guard dir.z < -1e-4 else { return nil }
+        let t = -distance / dir.z
+        let p = t * dir
+        return SIMD2(p.x / extent.x + 0.5, 0.5 - (p.y - verticalOffset) / extent.y)
+    }
+
     /// Rotation-only model transform; the surface geometry itself comes from
     /// `surfacePoint(u:v:aspect:)`.
     public func anchorRotation() -> simd_float4x4 {

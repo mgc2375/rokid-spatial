@@ -14,6 +14,10 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     var onFrame: ((CVPixelBuffer) -> Void)?
     /// Called on the main queue if the stream dies unexpectedly.
     var onStop: ((Error) -> Void)?
+    /// Called on the capture queue for every sample, idle ones included —
+    /// proof the stream is alive when the captured content is simply still.
+    /// A remote PC's window can sit unchanged for minutes.
+    var onHeartbeat: (() -> Void)?
 
     private var stream: SCStream?
     private let queue = DispatchQueue(label: "com.rokidspatial.capture", qos: .userInteractive)
@@ -42,11 +46,89 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
 
     enum CaptureError: Error, CustomStringConvertible {
         case displayNotShareable
+        case windowNotFound(String)
 
         var description: String {
-            "ScreenCaptureKit does not list the desktop display as shareable. "
-            + "Grant Screen Recording permission in System Settings → Privacy & Security."
+            switch self {
+            case .displayNotShareable:
+                return "ScreenCaptureKit does not list the desktop display as shareable. "
+                    + "Grant Screen Recording permission in System Settings → Privacy & Security."
+            case .windowNotFound(let app):
+                return "No \(app) window to show. Open your remote session in \(app) first, then press Start."
+            }
         }
+    }
+
+    /// The remote-desktop window being captured, when capturing one.
+    private(set) var windowID: CGWindowID?
+    /// That window's frame in global points (top-left origin), as last seen.
+    private(set) var windowFrame = CGRect.zero
+    private var startedAppName: String?
+
+    /// The biggest normal window of the app whose name contains `appName`.
+    static func findWindow(appName: String) async throws -> SCWindow? {
+        let content = try await SCShareableContent.excludingDesktopWindows(
+            true, onScreenWindowsOnly: false)
+        let needle = appName.lowercased()
+        return content.windows
+            .filter {
+                $0.windowLayer == 0
+                && $0.frame.width >= 320 && $0.frame.height >= 200
+                && ($0.owningApplication?.applicationName.lowercased().contains(needle) ?? false)
+            }
+            .max { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }
+    }
+
+    /// Capture one app's window on its own — the remote PC, nothing else of
+    /// the Mac. A desktop-independent window filter keeps delivering the
+    /// window's content even while it sits under the overlay.
+    func startWindow(appName: String, frameRate: Int, maxWidth: Int = 3008) async throws {
+        guard let window = try await Self.findWindow(appName: appName) else {
+            throw CaptureError.windowNotFound(appName)
+        }
+        let filter = SCContentFilter(desktopIndependentWindow: window)
+        let scale = CGFloat(filter.pointPixelScale)
+        var width = Int(window.frame.width * scale)
+        var height = Int(window.frame.height * scale)
+        if width > maxWidth {
+            height = Int(Double(height) * Double(maxWidth) / Double(width))
+            width = maxWidth
+        }
+        pixelWidth = width
+        pixelHeight = height
+        pointWidth = Int(window.frame.width)
+        AppLog.append("capture: window '\(window.title ?? "")' of \(window.owningApplication?.applicationName ?? appName), "
+            + "\(Int(window.frame.width))×\(Int(window.frame.height)) pt → \(width)×\(height) px @ \(frameRate) Hz")
+
+        let config = SCStreamConfiguration()
+        config.width = width
+        config.height = height
+        config.pixelFormat = kCVPixelFormatType_32BGRA
+        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(frameRate))
+        config.queueDepth = 4
+        config.showsCursor = false
+        config.colorSpaceName = CGColorSpace.sRGB
+        config.ignoreShadowsSingleWindow = true
+
+        let stream = SCStream(filter: filter, configuration: config, delegate: self)
+        try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+        try await stream.startCapture()
+        self.stream = stream
+        startedConfig = config
+        startedDisplayID = nil
+        startedAppName = appName
+        windowID = window.windowID
+        windowFrame = window.frame
+    }
+
+    /// True if the captured window moved, resized or went away since the
+    /// stream started — the caller restarts the capture to follow it.
+    func windowChanged() async -> Bool {
+        guard let startedAppName, let windowID else { return false }
+        guard let window = try? await Self.findWindow(appName: startedAppName) else { return true }
+        return window.windowID != windowID
+            || abs(window.frame.width - windowFrame.width) > 1
+            || abs(window.frame.height - windowFrame.height) > 1
     }
 
     /// `excludingWindowNumber` narrows the self-exclusion to a single window.
@@ -92,6 +174,8 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         self.stream = stream
 
         startedConfig = config
+        startedAppName = nil
+        windowID = nil
         startedDisplayID = displayID
         startedExcludingWindowNumber = excludingWindowNumber
         startedShowsCursor = showsCursor
@@ -182,6 +266,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
                 of type: SCStreamOutputType) {
         guard type == .screen, sampleBuffer.isValid else { return }
+        onHeartbeat?()
 
         // A frame arrives even when nothing changed on screen; those carry a
         // status other than .complete and no usable surface.

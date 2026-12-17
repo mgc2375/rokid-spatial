@@ -41,14 +41,71 @@ final class SpatialController: ObservableObject {
                 mode = .anchored
                 return
             }
-            screen.mode = mode
+            // A remote-PC session pins its screen in the room whatever the
+            // picker says; the choice still applies to the next session.
+            if !(sessionRemote && isRunning) { screen.mode = mode }
             persist(mode.rawValue, "anchorMode")
         }
     }
     @Published var distance: Float = 2.5 { didSet { screen.distance = distance; persist(distance, "distance") } }
     @Published var diagonal: Float = 1.5 { didSet { screen.diagonal = diagonal; persist(diagonal, "diagonal") } }
     @Published var height: Float = 0 { didSet { screen.verticalOffset = height; persist(height, "height") } }
-    @Published var curved = false { didSet { screen.curved = curved; persist(curved, "curved") } }
+    @Published var curved = false {
+        didSet { if !(sessionRemote && isRunning) { screen.curved = curved }; persist(curved, "curved") }
+    }
+
+    // MARK: Remote PC
+
+    /// Glasses-only, but the screen shows one app's window — the remote
+    /// desktop (GoToMyPC) — cropped to the PC's own picture, pinned in the
+    /// room, curved and edge-faded so it reads as a screen in space rather
+    /// than a Mac window. Turn your head to look across it.
+    @Published var remotePC = false { didSet { persist(remotePC, "remotePC") } }
+    /// The remote-desktop app, matched by name.
+    @Published var remoteApp = "GoToMyPC" { didSet { persist(remoteApp, "remoteApp") } }
+    /// Extra points cut from the top of the window, under the title bar —
+    /// for a viewer toolbar.
+    @Published var remoteTopCrop: Float = 0 { didSet { persist(remoteTopCrop, "remoteTopCrop") } }
+    /// How far the edges fade into the room, as a fraction of the screen.
+    @Published var feather: Float = 0.04 {
+        didSet { if sessionRemote { renderer?.feather = feather }; persist(feather, "feather") }
+    }
+    /// Send the head's aim to Claude-Skydive for look and pinch, and draw
+    /// the aim dot it sends back.
+    @Published var lookAndPinch = true { didSet { persist(lookAndPinch, "lookAndPinch") } }
+
+    // MARK: Holo (Revit model)
+
+    /// Holo mode: the Revit model from the office PC, as a hologram you
+    /// turn and slice with your hands, instead of the window.
+    @Published private(set) var holoMode = false
+    @Published private(set) var holoStatus = "Holo: Claude-Skydive not connected"
+    /// 0 material colours, 1 one-hue hologram.
+    @Published var holoStyle = 0 { didSet { holo?.style = holoStyle; persist(holoStyle, "holoStyle") } }
+    @Published private(set) var holoPicked = ""
+    private var holo: HoloRenderer?
+    private let holoClient = HoloClient()
+
+    /// Fixed for a session at Start.
+    private(set) var sessionRemote = false
+    private var gazeLink: GazeLink?
+    private var remoteWatchInFlight = false
+    private final class CropThrottle: @unchecked Sendable {
+        private let lock = NSLock()
+        private var last: CFAbsoluteTime = 0
+        func due(every seconds: CFAbsoluteTime) -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            let now = CFAbsoluteTimeGetCurrent()
+            guard now - last >= seconds else { return false }
+            last = now
+            return true
+        }
+        func reset() { lock.lock(); last = 0; lock.unlock() }
+    }
+    private let cropThrottle = CropThrottle()
+
+    /// The side screens this session uses; a remote-PC session has none.
+    private var liveSides: [Int] { sessionRemote ? [] : sideScreens.indices }
     /// Glasses-only: extra virtual desktops rendered as screens hanging next
     /// to the main one, triple-monitor style. Side screens are always created
     /// at the main desktop's resolution, so the three screens match exactly.
@@ -401,6 +458,12 @@ final class SpatialController: ObservableObject {
         if d.object(forKey: "lockRoll") != nil { lockRoll = d.bool(forKey: "lockRoll") }
         if d.object(forKey: "dimBuiltin") != nil { dimBuiltin = d.bool(forKey: "dimBuiltin") }
         if d.object(forKey: "autoCalibrate") != nil { autoCalibrate = d.bool(forKey: "autoCalibrate") }
+        if d.object(forKey: "remotePC") != nil { remotePC = d.bool(forKey: "remotePC") }
+        if let v = d.string(forKey: "remoteApp"), !v.isEmpty { remoteApp = v }
+        load("remoteTopCrop", into: &remoteTopCrop)
+        load("feather", into: &feather)
+        if d.object(forKey: "lookAndPinch") != nil { lookAndPinch = d.bool(forKey: "lookAndPinch") }
+        if d.object(forKey: "holoStyle") != nil { holoStyle = d.integer(forKey: "holoStyle") }
 
         // Property observers don't fire during init, so the loaded values
         // have to be pushed into the render-side objects by hand.
@@ -490,18 +553,10 @@ final class SpatialController: ObservableObject {
         guard let captureID else { return }
         Task {
             await capture.stop()
-            try? await capture.start(
-                displayID: captureID,
-                frameRate: captureRate,
-                // The exclusion exists to break same-display recursion:
-                // glasses-only captures the very display the overlay covers.
-                excludingWindowNumber: source == .glassesOnly
-                    ? window?.windowNumber : nil,
-                showsCursor: source != .glassesOnly
-            )
+            try? await startMainCapture(displayID: captureID)
             frameClock.mark()
             if source == .glassesOnly {
-                for index in sideScreens.indices {
+                for index in liveSides {
                     guard let sideID = sideDisplays[index].displayID else { continue }
                     let sideCapture = sideCaptures[index]
                     await sideCapture.stop()
@@ -577,6 +632,10 @@ final class SpatialController: ObservableObject {
         }
 
         isStarting = true
+        // Remote PC is a glasses-only variant: same display setup, one
+        // window captured instead of the desktop.
+        sessionRemote = remotePC && source == .glassesOnly
+        cropThrottle.reset()
 
         let displayMode: DisplayMode = .sameOnBoth
         setStatus("Switching the glasses to 60 Hz…")
@@ -638,7 +697,7 @@ final class SpatialController: ObservableObject {
             let sideSize = sideLayout == .portrait
                 ? (width: effective.height, height: effective.width)
                 : effective
-            for index in sideScreens.indices {
+            for index in liveSides {
                 do {
                     // Match the panel's rate: a 60 Hz virtual display in the
                     // set drags the whole composition back down to ~60-90
@@ -655,7 +714,7 @@ final class SpatialController: ObservableObject {
             // Let the window server enumerate them before capture, then push
             // the main desktop's size back — creating displays makes macOS
             // re-apply the mode it remembers, undoing the chosen size.
-            if !sideScreens.indices.isEmpty {
+            if !liveSides.isEmpty {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 await Task.detached { [displays] in
                     displays.reapplyDesktopSize()
@@ -682,14 +741,58 @@ final class SpatialController: ObservableObject {
         renderer.sideStacked = sideLayout == .stacked
         self.renderer = renderer
         pushAxisLocks()
+        attachHolo(to: renderer)
+        if sessionRemote {
+            // Pinned in the room, curved, no hard edge: you look across the
+            // PC's screen by turning your head, and it hangs in space.
+            screen.mode = .anchored
+            screen.curved = true
+            renderer.feather = feather
+            renderer.contentCrop = SIMD4(0, 0, 1, 1)
+            if lookAndPinch {
+                let link = GazeLink()
+                gazeLink = link
+                renderer.gazeSink = { link.sendGaze($0) }
+                renderer.aimPosition = {
+                    if let aim = link.aim() { return (aim.uv, aim.state) }
+                    // No hand in view (or Skydive not running): a faint
+                    // reticle where the head points.
+                    if let gaze = link.lastGaze { return (gaze, 4) }
+                    return nil
+                }
+                Self.appendLog("remote: look and pinch on — gaze to 127.0.0.1:\(GazeLink.gazePort), aim from :\(GazeLink.aimPort)")
+            }
+        }
 
         createOverlayWindow(renderer: renderer)
         startIMU()
 
+        let remote = sessionRemote
+        let capture = self.capture
+        let throttle = cropThrottle
+        let topCrop = remoteTopCrop
+        let glassesHeight = displays.glassesFrame.height
         capture.onFrame = { [weak self, weak renderer] buffer in
             renderer?.submit(frame: buffer)
             self?.frameClock.mark()
+            // Find the PC's picture in the viewer window once a second: the
+            // title bar goes (unless full screen), and so do letterbox bars.
+            if remote, let renderer, throttle.due(every: 1) {
+                let frame = capture.windowFrame
+                let fullScreen = glassesHeight > 0 && frame.height >= glassesHeight - 1
+                let top = (fullScreen ? 0 : RemoteCrop.titleBarPoints) + topCrop
+                let ppp = Float(frame.width) / Float(max(CVPixelBufferGetWidth(buffer), 1))
+                if let crop = RemoteCrop.analyze(buffer, topPoints: top, pointsPerPixel: ppp),
+                   simd_length(crop - renderer.contentCrop) > 0.002 {
+                    renderer.contentCrop = crop
+                    AppLog.append(String(format: "remote: PC picture at %.3f, %.3f – %.3f, %.3f of the window",
+                                         crop.x, crop.y, crop.z, crop.w))
+                }
+            }
         }
+        // A still remote screen sends no new frames; idle samples still
+        // prove the stream is alive.
+        capture.onHeartbeat = remote ? { [weak self] in self?.frameClock.mark() } : nil
         capture.onStop = { [weak self] error in
             self?.handleCaptureDeath(error)
         }
@@ -702,18 +805,7 @@ final class SpatialController: ObservableObject {
         var captureError: Error?
         for attempt in 1...3 {
             do {
-                try await capture.start(
-                    displayID: captureID,
-                    frameRate: captureRate,
-                    // Breaks the same-display recursion — see the note at the
-                    // first call site.
-                    excludingWindowNumber: source == .glassesOnly
-                        ? window?.windowNumber : nil,
-                    // In glasses-only mode the renderer draws its own cursor;
-                    // SCK's would be a duplicate whenever the system cursor
-                    // transiently becomes visible again.
-                    showsCursor: source != .glassesOnly
-                )
+                try await startMainCapture(displayID: captureID)
                 captureError = nil
                 break
             } catch {
@@ -740,6 +832,13 @@ final class SpatialController: ObservableObject {
             reason: "Realtime XR rendering")
         isRunning = true
         isStarting = false
+        if sessionRemote {
+            // Pin the screen straight ahead once the fusion has settled.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard let self, self.isRunning, self.sessionRemote else { return }
+                self.screen.recenter(head: self.filter.relativeOrientation)
+            }
+        }
         // Report what is actually being captured.
         let size = displays.glassesPixelSize
         setStatus(String(format: "Running — %.0f×%.0f @ %d Hz",
@@ -765,7 +864,7 @@ final class SpatialController: ObservableObject {
             // the top/bottom for Stacked. Position everything first,
             // then re-assert the main desktop's size — every
             // reconfiguration invites macOS to revert it.
-            for index in sideScreens.indices {
+            for index in liveSides {
                 guard let sideID = sideDisplays[index].displayID else { continue }
                 switch sidePlacement(index) {
                 case .right: displays.positionToRight(sideID, of: captureID)
@@ -774,7 +873,7 @@ final class SpatialController: ObservableObject {
                 case .below: displays.positionBelow(sideID, of: captureID)
                 }
             }
-            if !sideScreens.indices.isEmpty {
+            if !liveSides.isEmpty {
                 await Task.detached { [displays] in
                     displays.reapplyDesktopSize()
                 }.value
@@ -783,7 +882,7 @@ final class SpatialController: ObservableObject {
             // re-apply its remembered (unmirrored) arrangement; put the
             // built-in back into the mirror set before capture starts.
             _ = displays.reassertGlassesOnlyMirror()
-            for index in sideScreens.indices {
+            for index in liveSides {
                 guard let sideID = sideDisplays[index].displayID else { continue }
                 let sideCapture = sideCaptures[index]
                 sideCapture.onFrame = { [weak renderer] buffer in
@@ -807,13 +906,15 @@ final class SpatialController: ObservableObject {
                 }
             }
 
-            attachRenderedCursor(to: renderer, displayID: captureID)
+            // Remote PC: the Mac's own pointer has no business on the PC's
+            // screen; the aim dot stands in for the PC's.
+            if !sessionRemote { attachRenderedCursor(to: renderer, displayID: captureID) }
             SystemCursor.hide()
             DockAutoHide.engage()
             cursorTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { _ in
                 SystemCursor.reassertHidden()
                 Task { @MainActor [weak self, weak renderer] in
-                    guard let self, let renderer else { return }
+                    guard let self, let renderer, !self.sessionRemote else { return }
                     self.updateCursorSprite(renderer: renderer)
                     self.cursorShakeAndRescueTick(renderer: renderer)
                 }
@@ -829,7 +930,7 @@ final class SpatialController: ObservableObject {
 
         // Surface n+1 is side screen n (0 right, 1 left).
         var sideBounds: [CGRect?] = [nil, nil]
-        for index in sideScreens.indices {
+        for index in liveSides {
             guard let id = sideDisplays[index].displayID else { continue }
             sideBounds[index] = CGDisplayBounds(id)
         }
@@ -979,18 +1080,17 @@ final class SpatialController: ObservableObject {
             }
             guard let captureID else { return }  // the watchdog handles this
             do {
-                try await self.capture.start(
-                    displayID: captureID,
-                    frameRate: self.captureRate,
-                    // Breaks the same-display recursion — see the note at
-                    // the first call site.
-                    excludingWindowNumber: self.source == .glassesOnly
-                        ? self.window?.windowNumber : nil,
-                    showsCursor: self.source != .glassesOnly
-                )
+                try await self.startMainCapture(displayID: captureID)
                 self.frameClock.mark()
                 Self.appendLog("Capture restarted")
             } catch {
+                // The remote window closed (session ended, reconnecting):
+                // keep the session and let remoteWindowTick pick it back up.
+                if self.sessionRemote {
+                    self.frameClock.mark()
+                    self.setStatus("Waiting for the \(self.remoteApp) window…")
+                    return
+                }
                 self.setStatus("Capture could not be restarted: \(error)", isError: true)
                 self.stop()
             }
@@ -1092,7 +1192,149 @@ final class SpatialController: ObservableObject {
         metalView = nil
         window?.orderOut(nil)
         window = nil
+        renderer?.gazeSink = nil
+        renderer?.aimPosition = nil
+        if holoMode { holoClient.send(["t": "holo", "on": false]) }
+        holoMode = false
+        renderer?.holoActive = false
+        renderer?.holo = nil
+        holo = nil
+        // The link itself stays up between sessions; only its handlers go.
+        holoClient.onMessage = nil
+        holoClient.onConnection = nil
         renderer = nil
+        gazeLink = nil
+        capture.onHeartbeat = nil
+        // Hand the screen back to the user's own choices.
+        screen.mode = mode
+        screen.curved = curved
+    }
+
+    // MARK: Holo
+
+    /// Give the session's renderer a hologram and open the link to Skydive's
+    /// webcam end, which brings the model, the hand gestures and the picks.
+    private func attachHolo(to renderer: Renderer) {
+        guard let holo = HoloRenderer(device: renderer.device) else { return }
+        holo.style = holoStyle
+        self.holo = holo
+        renderer.holo = holo
+        let client = holoClient
+        holo.onPick = { [weak self] id in
+            client.send(["t": "holo-select", "ids": id.map { [NSNumber(value: $0)] } ?? []])
+            let label = id.flatMap { holo.model.meta(for: $0)?.label } ?? (id.map { "element \($0)" } ?? "")
+            DispatchQueue.main.async { self?.holoPicked = label }
+        }
+        client.onMessage = { [weak self] m in
+            guard let t = m["t"] as? String else { return }
+            if t == "holo-g" {
+                let batch = (m["e"] as? [[Any]] ?? []).compactMap { e -> (String, Float, Float)? in
+                    guard e.count == 3, let kind = e[0] as? String else { return nil }
+                    return (kind, (e[1] as? NSNumber)?.floatValue ?? 0, (e[2] as? NSNumber)?.floatValue ?? 0)
+                }
+                if batch.contains(where: { $0.0 == "toggle" }) {
+                    DispatchQueue.main.async { self?.toggleHolo() }
+                }
+                holo.enqueue(batch.filter { $0.0 != "toggle" })
+                return
+            }
+            if holo.model.apply(m), t == "holo-error" || t == "holo-end" || t == "holo-begin" {
+                DispatchQueue.main.async { self?.refreshHoloStatus() }
+            }
+        }
+        client.onConnection = { [weak self] up in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                // Skydive restarted while in holo: ask again.
+                if up, self.holoMode { client.send(["t": "holo", "on": true, "max_tris": 2_000_000]) }
+                self.refreshHoloStatus()
+            }
+        }
+        client.start()
+    }
+
+    /// Window ↔ holo. Hotkey ⌃⌥H, the settings button, or both hands two
+    /// fingers up held for a moment.
+    func toggleHolo() {
+        guard isRunning, let renderer, let holo else {
+            holoStatus = "Holo: start the glasses first"
+            return
+        }
+        holoMode.toggle()
+        if holoMode {
+            holo.model.clear()
+            holo.replace()
+            holoClient.send(["t": "holo", "on": true, "max_tris": 2_000_000])
+        } else {
+            holoClient.send(["t": "holo", "on": false])
+        }
+        renderer.holoActive = holoMode
+        Self.appendLog(holoMode ? "holo: on — asking the office PC for Revit's 3D view" : "holo: off — back to the window")
+        refreshHoloStatus()
+    }
+
+    /// Put the hologram straight ahead again at its starting size.
+    func resetHolo() { holo?.replace() }
+
+    private func refreshHoloStatus() {
+        guard let holo else { holoStatus = "Holo: not running"; return }
+        let model = holo.model
+        if !holoClient.isConnected {
+            holoStatus = "Holo: Claude-Skydive (--gaze) not running on this Mac"
+        } else if let error = model.lastError, holoMode {
+            holoStatus = "Holo: \(error)"
+        } else if !holoMode {
+            holoStatus = "Holo: ready (⌃⌥H, or both hands ✌️ held)"
+        } else if !model.hasGeometry {
+            holoStatus = "Holo: waiting for Revit's 3D view…"
+        } else {
+            holoStatus = String(format: "Holo: %@ — %d elements, %.1fk triangles%@%@",
+                                model.title, model.elementCount, Double(model.triangles) / 1000,
+                                model.complete ? "" : " (arriving…)", model.truncated ? ", cut at the limit" : "")
+        }
+    }
+
+    /// Start the main capture stream: the remote-desktop window in a
+    /// remote-PC session, otherwise the display.
+    private func startMainCapture(displayID: CGDirectDisplayID) async throws {
+        if sessionRemote {
+            try await capture.startWindow(appName: remoteApp, frameRate: captureRate)
+            cropThrottle.reset()
+            return
+        }
+        try await capture.start(
+            displayID: displayID,
+            frameRate: captureRate,
+            // Breaks the same-display recursion: glasses-only captures the
+            // very display the overlay covers.
+            excludingWindowNumber: source == .glassesOnly ? window?.windowNumber : nil,
+            // In glasses-only mode the renderer draws its own cursor; SCK's
+            // would be a duplicate whenever the system cursor transiently
+            // becomes visible again.
+            showsCursor: source != .glassesOnly
+        )
+    }
+
+    /// Follow the remote-desktop window: a resize, a new window (reconnect)
+    /// or full screen toggling restarts the capture on it. While it is
+    /// gone the last picture stays up and the watchdog is held off.
+    private func remoteWindowTick() {
+        guard isRunning, sessionRemote, !remoteWatchInFlight else { return }
+        remoteWatchInFlight = true
+        Task {
+            defer { self.remoteWatchInFlight = false }
+            guard await self.capture.windowChanged() else { return }
+            await self.capture.stop()
+            do {
+                try await self.capture.startWindow(appName: self.remoteApp, frameRate: self.captureRate)
+                self.cropThrottle.reset()
+                self.frameClock.mark()
+                Self.appendLog("remote: the \(self.remoteApp) window changed — capture follows it")
+            } catch {
+                self.frameClock.mark()
+                self.setStatus("Waiting for the \(self.remoteApp) window…")
+            }
+        }
     }
 
     // MARK: Pieces
@@ -1424,6 +1666,8 @@ final class SpatialController: ObservableObject {
                     Self.appendLog("auto-calibrate: glasses still for 4 s — learning gyro bias")
                     self.filter.beginCalibration(seconds: 4)
                 }
+                self.remoteWindowTick()
+                if self.holoMode || self.holo != nil { self.refreshHoloStatus() }
                 self.healthCheck()
             }
         }
@@ -1481,7 +1725,7 @@ final class SpatialController: ObservableObject {
             // put them back and re-derive the cursor mapping, whose display
             // bounds were captured at attach time.
             if source == .glassesOnly, !layoutFixInFlight {
-                let sides = sideScreens.indices.compactMap { index -> (id: CGDirectDisplayID, placement: DisplayManager.SidePlacement)? in
+                let sides = liveSides.compactMap { index -> (id: CGDirectDisplayID, placement: DisplayManager.SidePlacement)? in
                     guard let id = sideDisplays[index].displayID else { return nil }
                     return (id, sidePlacement(index))
                 }
@@ -1566,6 +1810,7 @@ final class SpatialController: ObservableObject {
     func recenter() {
         filter.recenter()
         screen.recenter(head: filter.relativeOrientation)
+        if holoMode { holo?.replace() }
     }
 
     /// Learn the gyroscope bias. Worth doing once per session: measured drift

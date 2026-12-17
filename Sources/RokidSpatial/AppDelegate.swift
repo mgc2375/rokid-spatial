@@ -127,6 +127,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hotkeys.register(keyCode: kVK_ANSI_M, label: "Toggle mode") { [controller] in
             Task { @MainActor in controller.toggleMode() }
         }
+        hotkeys.register(keyCode: kVK_ANSI_H, label: "Window / holo") { [controller] in
+            Task { @MainActor in controller.toggleHolo() }
+        }
         hotkeys.register(keyCode: kVK_ANSI_Equal, label: "Further") { [controller] in
             Task { @MainActor in controller.nudgeDistance(0.25) }
         }

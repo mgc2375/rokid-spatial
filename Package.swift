@@ -42,5 +42,10 @@ let package = Package(
             name: "RokidProbe",
             path: "Sources/RokidProbe"
         ),
+        .testTarget(
+            name: "RokidKitTests",
+            dependencies: ["RokidKit"],
+            path: "Tests/RokidKitTests"
+        ),
     ]
 )
