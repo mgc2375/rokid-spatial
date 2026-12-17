@@ -115,8 +115,9 @@ default GoToMyPC, the remote desktop of another computer.
 
 With **Look and pinch** on, it sends where your head points on the PC's picture (0..1) to
 127.0.0.1:7312, at the render rate. Claude-Skydive's webcam end (`skydived --gestures-send ...
---gaze`) turns that plus your hand into the PC's pointer and sends it to the office PC. It sends the
-aim back to :7313, and the glasses draw that as a dot straight away. The full setup is in
+--gaze`) drives the PC's pointer with your hand alone; your head only moves the display (add
+`--head-aim` to let the head aim as well). It sends the pointer back to :7313, and the glasses draw
+it as a dot straight away, ahead of the remote-desktop video. The full setup is in
 Claude-Skydive's `docs/look-and-pinch.md`.
 
 ## Holo mode (Revit model as a hologram)

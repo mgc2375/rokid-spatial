@@ -753,11 +753,11 @@ final class SpatialController: ObservableObject {
                 let link = GazeLink()
                 gazeLink = link
                 renderer.gazeSink = { link.sendGaze($0) }
+                // The hand drives the pointer; the head only moves the
+                // display. So the dot is only ever where Skydive is putting
+                // the pointer, never where the head happens to point.
                 renderer.aimPosition = {
                     if let aim = link.aim() { return (aim.uv, aim.state) }
-                    // No hand in view (or Skydive not running): a faint
-                    // reticle where the head points.
-                    if let gaze = link.lastGaze { return (gaze, 4) }
                     return nil
                 }
                 Self.appendLog("remote: look and pinch on — gaze to 127.0.0.1:\(GazeLink.gazePort), aim from :\(GazeLink.aimPort)")
